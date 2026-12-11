@@ -1,0 +1,1439 @@
+﻿// Adventurers Across Worlds 0.2.0 — review-only merged source.
+// Do not add this file alongside Source/*.cs in a project.
+using BepInEx;
+using BepInEx.Configuration;
+using HarmonyLib;
+using Newtonsoft.Json;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Xml.Linq;
+using Formatting = Newtonsoft.Json.Formatting;
+using static AdventurersAcrossWorlds.Storage;
+using static AdventurersAcrossWorlds.Localization;
+
+// ===== Export/CharacterExporter.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class CharacterExporter
+    {
+        internal static List<ElementData> CaptureElements(ElementContainer container)
+        {
+            return container.dict.Values.Select(e => new ElementData
+            {
+                Id = e.id,
+                Value = e.ValueWithoutLink,
+                Exp = e.vExp,
+                Potential = e.Potential,
+                TempPotential = e.vTempPotential
+            }).OrderBy(e => e.Id).ToList();
+        }
+
+        internal static CharacterData Capture(Chara c, Zone home, Point fallback)
+        {
+            Point p = c.currentZone == home ? c.pos : fallback;
+            if (p == null) p = fallback;
+            var d = new CharacterData
+            {
+                Uid = c.uid,
+                Id = c.id,
+                Name = c.NameSimple,
+                Alias = c._alias,
+                Race = c.race.id,
+                Job = c.job.id,
+                Level = c.LV,
+                Exp = c.exp,
+                Feat = c.feat,
+                Age = c.bio == null ? -1 : c.bio.GetAge(c),
+                X = p.x,
+                Z = p.z,
+                Skin = c.idSkin,
+                Fur = c.c_fur,
+                Material = c.idMaterial,
+                MainElement = c.c_idMainElement,
+                Elemental = c.isElemental,
+                RarityLevel = c.rarityLv,
+                Faith = c.idFaith,
+                DaysWithGod = c.c_daysWithGod,
+                Portrait = c.c_idPortrait,
+                Tone = c.c_idTone,
+                BioJson = Pack(c.bio),
+                PccJson = Pack(c.pccData),
+                GenesJson = Pack(c.c_genes),
+                Abilities = c._listAbility == null ? null : new List<int>(c._listAbility),
+                Elements = CaptureElements(c.elements)
+            };
+            foreach (BodySlot slot in c.body.slots)
+            {
+                d.Slots.Add(slot.elementId);
+                Thing t = slot.thing;
+                if (t == null) continue;
+                d.HasGearDna |= t.c_DNA != null;
+                d.Gear.Add(new GearData
+                {
+                    Slot = slot.index,
+                    Id = t.id,
+                    Material = t.idMaterial,
+                    Level = t.LV,
+                    GenLevel = t.genLv,
+                    RarityLevel = t.rarityLv,
+                    Enchant = t.encLV,
+                    Bless = (int)t.blessedState,
+                    Num = t.Num,
+                    Skin = t.idSkin,
+                    Dyed = t.isDyed,
+                    Dye = t.c_dyeMat,
+                    AltName = t.c_altName,
+                    DnaJson = Pack(t.c_DNA),
+                    Sockets = t.sockets == null ? null : new List<int>(t.sockets),
+                    Elements = CaptureElements(t.elements)
+                });
+            }
+            return d;
+        }
+    }
+}
+
+// ===== Export/ExportService.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ExportService
+    {
+        internal static Snapshot Export(bool residents)
+        {
+    
+            Chara pc = EClass.pc;
+            Zone home = pc.homeZone;
+            if (home == null || home != EClass._zone || home.map == null || home.lv != 0 || home.subset != null || home.Region == null)
+                throw new InvalidOperationException(T("home_required"));
+            string key = TargetKey;
+            var data = new Snapshot
+            {
+                Key = key,
+                SourceSave = Game.id,
+                SourceCloud = EClass.game.isCloud,
+                Revision = System.Guid.NewGuid().ToString("N"),
+                ExportedUtc = DateTime.UtcNow.ToString("o"),
+                Leader = CharacterExporter.Capture(pc, home, pc.pos),
+                Land = new LandData
+                {
+                    Name = home.Name,
+                    Parent = home.Region.id,
+                    Profile = home.IdProfile,
+                    Biome = home.IdBiome,
+                    X = home.x,
+                    Y = home.y,
+                    Icon = home.icon,
+                    Electricity = home.BaseElectricity
+                }
+            };
+            var seen = new HashSet<int> { pc.uid };
+            if (pc.party != null)
+                foreach (Chara pet in pc.party.members.ToList())
+                    if (pet != null && !pet.isDead && !pet.isDestroyed && !pet.isSummon && seen.Add(pet.uid)) data.Pets.Add(CharacterExporter.Capture(pet, home, pc.pos));
+            if (residents)
+                foreach (Chara c in home.map.charas.Concat(EClass.game.cards.globalCharas.Values.Where(x => x.homeZone == home)).ToList())
+                    if (c != null && !c.isDead && !c.isDestroyed && !c.isSummon && !c.IsMinion && !c.trait.IsUnique &&
+                        c.homeZone == home && c.IsPCFaction && seen.Add(c.uid)) data.Residents.Add(CharacterExporter.Capture(c, home, pc.pos));
+            string output = ExportMapPath(data);
+            MapExporter.ExportLand(home, data, output);
+            MapValidator.Validate(output);
+            data.MapSha256=BackupService.FileHash(output);
+            // Publish the manifest only after the revision's map was written successfully.
+            WriteJson(Path.Combine(ExportFolder(key), "manifest.json"), data);
+            return data;
+        }
+    }
+}
+
+// ===== Export/MapExporter.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class MapExporter
+    {
+        internal static void ExportLand(Zone home, Snapshot data, string path)
+        {
+            Map map = home.map;
+            string stage = Path.Combine(DataRoot, "Work", System.Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stage);
+            string dir = stage + "/";
+            var things = map.things;
+            var chars = map.charas;
+            var serialized = map.serializedCharas;
+            var dead = map.deadCharas;
+            var deadShort = map.deadCharasShort;
+            var oldCustom = map.custom;
+            var oldWidths = map.cellWidths;
+            var oldEffects = map.cellEffects;
+            var oldCompression = map.compression;
+            var oldVersion = map.version;
+            int oldBits = map._bits;
+            string oldCustomId = oldCustom == null ? null : oldCustom.id;
+            var export = new ZoneExportData { name = data.Land.Name, usermap = false };
+            try
+            {
+                // Native map format, but explicitly exclude all characters/loose loot from the map.
+                // Installed furniture is restored through native SerializedCards, not copied UID objects.
+                map.things = new List<Thing>(); map.charas = new List<Chara>();
+                map.serializedCharas = new List<Chara>(); map.deadCharas = new List<Chara>(); map.deadCharasShort = new List<Chara>();
+                map.cellWidths = new Dictionary<string, int>(); map.cellEffects = new Dictionary<int, CellEffect>();
+                map.Save(dir, export);
+                foreach (Thing t in things)
+                {
+                    if (!t.IsInstalled || t.isDestroyed || t.c_altName == "DebugContainer") continue;
+                    export.serializedCards.Add(t);
+                    var card = export.serializedCards.cards[export.serializedCards.cards.Count - 1];
+                    card.isEmpty = true;
+                }
+                map.ExportMetaData(dir, "sda_" + data.Key);
+                IO.SaveFile(dir + "export", export, compress: true);
+                CopyDirIfExists(Path.Combine(home.pathSave, "Texture Replace"), Path.Combine(stage, "Texture Replace"));
+                CopyDirIfExists(Path.Combine(home.pathTemp, "Texture Replace"), Path.Combine(stage, "Texture Replace"));
+                AtomicWrite(path, tmp =>
+                {
+                    using (var f = File.Create(tmp)) using (var zip = new ZipArchive(f, ZipArchiveMode.Create))
+                        foreach (string file in Directory.GetFiles(stage, "*", SearchOption.AllDirectories))
+                        {
+                            string entry = file.Substring(stage.Length + 1).Replace('\\', '/');
+                            using (var input = File.OpenRead(file)) using (var output = zip.CreateEntry(entry).Open()) input.CopyTo(output);
+                        }
+                });
+                if (!Zone.IsImportValid(path)) throw new InvalidDataException(T("invalid_map"));
+            }
+            finally
+            {
+                map.things = things; map.charas = chars; map.serializedCharas = serialized; map.deadCharas = dead; map.deadCharasShort = deadShort;
+                map.custom = oldCustom; if (oldCustom != null) oldCustom.id = oldCustomId;
+                map.cellWidths = oldWidths; map.cellEffects = oldEffects; map.compression = oldCompression; map.version = oldVersion; map._bits = oldBits;
+                if (Directory.Exists(stage)) Directory.Delete(stage, true);
+            }
+        }
+    }
+}
+
+// ===== Import/CharacterImporter.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class CharacterImporter
+    {
+        internal static Chara ApplyCharacter(Snapshot snapshot, int role, CharacterData d, Zone z, Options opt, List<Thing> prepared)
+        {
+            Chara c = CharacterRegistry.Find(snapshot, d, z);
+            bool fresh = c == null;
+            bool all = fresh;
+            if (!all && !opt.Identity && !opt.Appearance && !opt.Build && !opt.Gear && !opt.Faith && !opt.Revive) { CharacterRegistry.Mark(snapshot,d,c,role); return c; }
+            if (fresh)
+            {
+                c = CharaGen.Create(d.Id, d.Level);
+                // CharaGen/Card.Create assigns a new destination UID. Never reuse the exported UID.
+                c.SetFaction(z.mainFaction);
+                c.SetHostility(Hostility.Neutral);
+                c.c_idBacker = 0;
+                c.things.DestroyAll();
+            }
+            bool build = all || opt.Build, gear = all || opt.Gear;
+            string retainedPcc = !all && !opt.Appearance && build ? Pack(c.pccData) : null;
+            bool preservePcc = !all && !opt.Appearance && build;
+            if (gear && !fresh)
+                foreach (Thing old in c.body.slots.Where(s => s.thing != null).Select(s => s.thing).Distinct().ToList()) { if(!old.isDestroyed) old.Destroy(); }
+            if (build)
+            {
+                if (c.race.id != d.Race) c.ChangeRace(d.Race);
+                if (c.job.id != d.Job) c.ChangeJob(d.Job);
+                c.SetLv(d.Level); c.exp = d.Exp; c.rarityLv = d.RarityLevel;
+                c.ChangeMaterial(d.Material, ignoreFixedMaterial: true);
+                if (c.c_idMainElement != d.MainElement) c.SetMainElement(d.MainElement, elemental: d.Elemental);
+                c.isElemental = d.Elemental;
+                c.c_genes = Unpack(d.GenesJson, c.c_genes);
+                c._listAbility = d.Abilities == null ? new List<int>() : new List<int>(d.Abilities);
+                c._ability = null;
+                ElementImporter.RestoreElements(c.elements, d.Elements);
+                c.feat = d.Feat;
+            }
+            if (gear)
+            {
+                // The exported character element values already include equipped DNA effects.
+                // Reattach as CharaBody.SetOwner(deserialized:true) does, NOT Equip/DNA.Apply again.
+                c.rawSlots = d.Slots.ToArray();
+                c.body = new CharaBody();
+                c.body.SetOwner(c);
+                for (int i=0;i<d.Gear.Count;i++)
+                {
+                    var item=d.Gear[i]; Thing t = prepared[i];
+                    c.AddThing(t, tryStack: false);
+                    if (t.parent != c) throw new InvalidOperationException(T("attach_gear") + item.Id);
+                    t.c_equippedSlot = item.Slot + 1;
+                }
+                c.body.SetOwner(c, deserialized: true);
+                c.body.RefreshBodyParts();
+                c.things.RefreshGrid();
+                c.SetTempHand();
+                if (build) { ElementImporter.RestoreElements(c.elements, d.Elements); c.feat = d.Feat; }
+            }
+            if (all || opt.Identity)
+            {
+                c.c_altName = d.Name; c._alias = d.Alias; c.c_idTone = d.Tone;
+                c.bio = Unpack(d.BioJson, c.bio) ?? c.bio;
+                if (c.bio != null && d.Age >= 0) { c.c_lockedAge = 0; c.bio.SetAge(c, d.Age); }
+            }
+            if (preservePcc)
+            {
+                c.pccData = Unpack(retainedPcc, c.pccData);
+                c._CreateRenderer(); if (c.IsPCC) c.SetPCCState(PCCState.Normal);
+            }
+            if (all || opt.Appearance)
+            {
+                c.pccData = Unpack(d.PccJson, c.pccData); c.idSkin = d.Skin; c.c_fur = d.Fur; c.c_idPortrait = d.Portrait;
+                c._CreateRenderer(); if (c.IsPCC) c.SetPCCState(PCCState.Normal);
+            }
+            if (all || opt.Faith)
+            {
+                c.SetFaith(string.IsNullOrEmpty(d.Faith) ? "eyth" : d.Faith);
+                c.c_daysWithGod = d.DaysWithGod;
+            }
+            c.RefreshFaithElement(); c.CalculateMaxStamina(); c.Refresh();
+            if (fresh)
+            {
+                c.isSummon = false; c.isSale = false; c.isRestrained = false;
+                c.SetBool("StayHomeZone", true);
+                c.SetGlobal(z, d.X, d.Z);
+                c.HealAll();
+        
+            }
+            else
+            {
+                // Existing NPC keeps its destination UID, position, relationships and ongoing state.
+                c.SetBool("StayHomeZone", true);
+                if (opt.Revive && c.isDead) { c.Revive(); c.HealAll(); c.homeZone = z; c.currentZone = z; c.global.transition = new ZoneTransition { state = ZoneTransition.EnterState.Exact, x = d.X, z = d.Z }; }
+            }
+            CharacterRegistry.Mark(snapshot,d,c,role);
+            return c;
+        }
+    }
+}
+
+// ===== Import/CharacterRegistry.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class CharacterRegistry
+    {
+        // Fixed mod-owned integer key; never use runtime string.GetHashCode for identity.
+        private const int IdentityKey = 1748312071;
+        internal static string Group(string zoneId) { return Prefix + "v2/" + zoneId + "/"; }
+        internal static string Key(string zoneId,int uid) { return Group(zoneId)+uid.ToString(CultureInfo.InvariantCulture); }
+        internal static string RoleKey(string zoneId,int uid) { return Group(zoneId)+"role/"+uid.ToString(CultureInfo.InvariantCulture); }
+        internal static string ZoneKey(string zoneId) { return Group(zoneId)+"zone"; }
+        internal static bool IsIdentityEntry(string zoneId,string key) { int n; return key.StartsWith(Group(zoneId),StringComparison.Ordinal) && int.TryParse(key.Substring(Group(zoneId).Length),out n) && n>0; }
+        internal static int SourceUid(string zoneId,string key) { return int.Parse(key.Substring(Group(zoneId).Length),CultureInfo.InvariantCulture); }
+        internal static Chara Find(Snapshot d, CharacterData c, Zone z)
+        {
+            int uid; string key=Key(d.ZoneId,c.Uid);
+            if (!EClass.player.dialogFlags.TryGetValue(key,out uid)) return null;
+            Chara npc; if (!EClass.game.cards.globalCharas.TryGetValue(uid,out npc) || npc==null || npc.isDestroyed) return null;
+            if (z==null || npc.IsPC || npc.IsPCFaction || npc.homeZone!=z || npc.GetStr(IdentityKey)!=key || npc.id!=c.Id) throw new InvalidOperationException(T("identity_mismatch",c.Name));
+            return npc;
+        }
+        internal static void Mark(Snapshot d,CharacterData c,Chara npc,int role)
+        { string key=Key(d.ZoneId,c.Uid); npc.SetStr(IdentityKey,key); EClass.player.dialogFlags[key]=npc.uid; EClass.player.dialogFlags[RoleKey(d.ZoneId,c.Uid)]=role; }
+        internal static Dictionary<int,Chara> Members(string id,Zone z)
+        {
+            var result=new Dictionary<int,Chara>();
+            foreach(var entry in EClass.player.dialogFlags.Where(x=>IsIdentityEntry(id,x.Key)).ToList())
+            {
+                Chara c; if (!EClass.game.cards.globalCharas.TryGetValue(entry.Value,out c) || c==null || c.isDestroyed) continue;
+                if(c.IsPC || c.IsPCFaction || c.homeZone!=z || c.GetStr(IdentityKey)!=entry.Key || result.ContainsValue(c)) throw new InvalidOperationException(T("identity_mismatch",c.Name));
+                result.Add(SourceUid(id,entry.Key),c);
+            }
+            // A marker without a registry entry must not be silently duplicated.
+            foreach(var c in EClass.game.cards.globalCharas.Values)
+            { string key=c.GetStr(IdentityKey); if(key!=null && key.StartsWith(Group(id),StringComparison.Ordinal) && !result.ContainsValue(c)) throw new InvalidOperationException(T("identity_mismatch",c.Name)); }
+            return result;
+        }
+        internal static void Forget(string id,int uid) { EClass.player.dialogFlags.Remove(Key(id,uid)); EClass.player.dialogFlags.Remove(RoleKey(id,uid)); }
+        internal static void CheckNpc(Chara c) { if(c.IsPC || c.IsPCFaction || c.IsInActiveZone || c.host!=null || c.ride!=null || c.parasite!=null || c.party==EClass.pc.party && c.party!=null) throw new InvalidOperationException(T("unsafe_npc",c.Name)); }
+    }
+}
+
+// ===== Import/ElementImporter.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ElementImporter
+    {
+        internal static void RestoreElements(ElementContainer target, List<ElementData> source)
+        {
+            var ids = new HashSet<int>(source.Select(x => x.Id));
+            foreach (var e in target.dict.Values.ToList())
+                if (!ids.Contains(e.id)) { e.vBase = checked(-e.vSource); e.vExp = 0; e.vPotential = 0; e.vTempPotential = 0; }
+            foreach (var row in source)
+            {
+                Element e = target.GetOrCreateElement(row.Id);
+                if (e == null) throw new InvalidDataException(T("restore_element") + row.Id);
+                // Compensate for race/job/material vSource regenerated using the destination UID.
+                // Do not copy vLink: equipment and faith links are rebuilt by native code.
+                e.vBase = checked(row.Value - e.vSource); e.vExp = row.Exp; e.vTempPotential = row.TempPotential;
+                e.vPotential = checked(row.Potential - row.TempPotential - e.vSourcePotential - e.MinPotential);
+            }
+        }
+    }
+}
+
+// ===== Import/EquipmentImporter.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class EquipmentImporter
+    {
+        internal static Thing RestoreGear(GearData d)
+        {
+            Thing t = ThingGen.Create(d.Id, d.Material, Math.Max(1, d.GenLevel));
+            t.LV = d.Level; t.rarityLv = d.RarityLevel; t.encLV = d.Enchant; t.blessedState = (BlessedState)d.Bless;
+            t.SetNum(Math.Max(1, d.Num)); t.idSkin = d.Skin; t.isDyed = d.Dyed; t.c_dyeMat = d.Dye;
+            t.c_altName = d.AltName; t.sockets = d.Sockets == null ? null : new List<int>(d.Sockets);
+            t.c_DNA = Unpack(d.DnaJson, t.c_DNA); t.c_uidAttune = 0; t.c_equippedSlot = 0;
+            t.things.DestroyAll(); ElementImporter.RestoreElements(t.elements, d.Elements); t.RefreshColor();
+            return t;
+        }
+    }
+}
+
+// ===== Import/ImportPlanner.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal sealed class ImportPlan
+    {
+        internal Snapshot Data;
+        internal Options Options;
+        internal Zone Zone;
+        internal bool First;
+        internal List<CharacterData> Characters=new List<CharacterData>();
+        internal Dictionary<int,int> Roles=new Dictionary<int,int>();
+        internal Dictionary<int,Chara> Owned;
+        internal List<int> Remove=new List<int>();
+        internal string Preview()
+        {
+            int fresh=Characters.Count(c=>!Owned.ContainsKey(c.Uid));
+            return T("preview",Data.Leader.Name,Data.Land.Name,fresh.ToString(),(Characters.Count-fresh).ToString(),Remove.Count.ToString())+"\n"+(First?T("new_zone"):"")+"\n"+(Options.Map?T("replace_map_warning"):"")+"\n"+(Options.Revive?T("revive_warning"):"")+"\n"+T("backup_notice");
+        }
+    }
+    internal static class ImportPlanner
+    {
+        internal static ImportPlan Build(Snapshot d,Options opt)
+        {
+            if(d.IsCurrentSource()) throw new InvalidOperationException(T("same_save"));
+            if(opt==null) throw new InvalidDataException(T("invalid_data"));
+            d.TargetKey=TargetKey;
+            if(EClass.game.spatials.Find("sda_"+Hash(d.SourceSave))!=null) throw new InvalidOperationException(T("legacy_conflict"));
+            Zone z=ZoneRegistry.Find(d);
+            ZoneRegistry.CheckLocation(d,z);
+            if(z!=null && (z.IsActiveZone || EClass._zone.GetTopZone()==z || EClass.pc.homeZone==z || EClass.player.nextZone==z)) throw new InvalidOperationException(T("leave_zone"));
+            var p=new ImportPlan { Data=d, Options=opt, Zone=z, First=z==null, Owned=CharacterRegistry.Members(d.ZoneId,z) };
+            if(p.First || opt.Map) MapValidator.ValidateSnapshot(d);
+            else if(!File.Exists(MapPath(d.ZoneId)) || !File.Exists(BookPath(d.ZoneId))) throw new InvalidOperationException(T("missing_generated"));
+            if(opt.Map && z!=null && (z.children.Count>0 || z.subset!=null || EClass.game.cards.globalCharas.Values.Any(c=>c.currentZone==z && c.homeZone!=z))) throw new InvalidOperationException(T("unsafe_zone"));
+            // Preserve existing NPCs even if the leader was lost. Only missing individuals get a full restore.
+            p.Characters.Add(d.Leader); p.Roles.Add(d.Leader.Uid,1);
+            foreach(var c in d.Pets) { p.Roles.Add(c.Uid,2); if(p.First || opt.Pets) p.Characters.Add(c); }
+            foreach(var c in d.Residents) { p.Roles.Add(c.Uid,3); if(p.First || opt.Residents) p.Characters.Add(c); }
+            foreach(var c in p.Characters) CharacterValidator.ValidateForApply(c,CharacterRegistry.Find(d,c,z),opt,p.First);
+            // Role changes are recognized independently of the update flags. Do not delete a pet that became a resident.
+            if(opt.RemovePets && !p.First)
+            {
+                foreach(var pair in p.Owned)
+                {
+                    int role;
+                    if(EClass.player.dialogFlags.TryGetValue(CharacterRegistry.RoleKey(d.ZoneId,pair.Key),out role) && role==2 && !p.Roles.ContainsKey(pair.Key))
+                    { CharacterRegistry.CheckNpc(pair.Value); if(pair.Value.currentZone!=z && pair.Value.currentZone!=null || EClass.game.cards.globalCharas.Values.Any(c=>c.c_uidMaster==pair.Value.uid && c!=pair.Value)) throw new InvalidOperationException(T("unsafe_npc",pair.Value.Name)); p.Remove.Add(pair.Key); }
+                }
+            }
+            Chara leader=CharacterRegistry.Find(d,d.Leader,z);
+            if(p.First || opt.Party || p.Remove.Count>0)
+            {
+                var desired=d.Pets.Select(c=>CharacterRegistry.Find(d,c,z));
+                PartyService.Validate(leader,p.Owned.Values,desired);
+                foreach(int uid in p.Remove) if(p.Owned[uid].party!=null && (leader==null || p.Owned[uid].party!=leader.party || p.Owned[uid].party.leader==p.Owned[uid])) throw new InvalidOperationException(T("party_conflict"));
+            }
+            return p;
+        }
+    }
+}
+
+// ===== Import/ImportService.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ImportService
+    {
+        internal static void Request(string key,Options options)
+        {
+            Transaction.RequireIdle();
+            var d=ExportStore.Read(key); var plan=ImportPlanner.Build(d,options);
+            if(File.Exists(PendingPath))
+            {
+                var pending=ReadJson<Pending>(PendingPath);
+                if(pending.Target!=TargetKey || pending.Key!=key) throw new InvalidOperationException(T("pending_other"));
+                if(pending.Revision!=d.Revision) throw new InvalidOperationException(T("pending_changed"));
+            }
+            if(plan.First && !ZoneRegistry.DefinitionReady(d))
+            {
+                WriteJson(PendingPath,new Pending { Target=TargetKey,Key=key,Revision=d.Revision,Options=options });
+                ZoneRegistry.Register(d);
+                Plugin.Notify(T("restart_needed")); return;
+            }
+            Apply(plan);
+        }
+        internal static void Resume()
+        {
+            Transaction.RequireIdle();
+            if(!File.Exists(PendingPath)) throw new InvalidOperationException(T("no_pending"));
+            var p=ReadJson<Pending>(PendingPath); var d=ExportStore.Read(p.Key); d.TargetKey=TargetKey;
+            if(p.Target!=TargetKey || p.Revision!=d.Revision) throw new InvalidOperationException(T("pending_changed"));
+            if(!ZoneRegistry.DefinitionReady(d)) throw new InvalidOperationException(T("restart_needed"));
+            Apply(ImportPlanner.Build(d,p.Options));
+        }
+        internal static void CancelPending()
+        {
+            Transaction.RequireIdle();
+            if(!File.Exists(PendingPath)) return;
+            var p=ReadJson<Pending>(PendingPath);
+            if(p.Target!=TargetKey) throw new InvalidDataException(T("invalid_data"));
+            CheckKey(p.Key); string id="aaw_"+Hash(TargetKey+"/"+p.Key);
+            if(EClass.game.spatials.Find(id)!=null) throw new InvalidOperationException(T("zone_mismatch"));
+            // Keep the generated definition/map as a harmless orphan; it may be used by a copied save.
+            DeleteFile(PendingPath); Plugin.Notify(T("pending_cancelled"));
+        }
+        private static void Apply(ImportPlan p)
+        {
+            var d=p.Data; var opt=p.Options;
+            Transaction.Execute("import",new[]{d.ZoneId},new string[0],()=>
+            {
+                // Game.Save may unload inactive maps, so rebuild the plan after the backup.
+                p=ImportPlanner.Build(d,opt);
+                if(p.Zone!=null && opt.Map && p.Zone.IsLoaded) throw new InvalidOperationException(T("leave_zone"));
+                var prepared=new Dictionary<int,List<Thing>>();
+                foreach(var c in p.Characters)
+                    if(!p.Owned.ContainsKey(c.Uid) || opt.Gear) prepared[c.Uid]=c.Gear.Select(EquipmentImporter.RestoreGear).ToList();
+                Zone z=p.Zone ?? ZoneRegistry.Create(d);
+                if(p.First || opt.Map)
+                {
+                    ZoneRegistry.InstallMap(d);
+                    z.isGenerated=false; z.isMapSaved=false;
+                }
+                if(p.First || opt.LandName) z.name=d.Land.Name;
+                foreach(var c in p.Characters)
+                {
+                    List<Thing> gear; prepared.TryGetValue(c.Uid,out gear);
+                    CharacterImporter.ApplyCharacter(d,p.Roles[c.Uid],c,z,opt,gear);
+                }
+                var owned=CharacterRegistry.Members(d.ZoneId,z);
+                foreach(var pair in p.Roles) if(owned.ContainsKey(pair.Key)) EClass.player.dialogFlags[CharacterRegistry.RoleKey(d.ZoneId,pair.Key)]=pair.Value;
+                Chara leader=CharacterRegistry.Find(d,d.Leader,z);
+                if(p.First || opt.Party) PartyService.Sync(leader,d.Pets.Select(c=>CharacterRegistry.Find(d,c,z)).Where(c=>c!=null).ToList(),owned);
+                foreach(int uid in p.Remove)
+                {
+                    Chara c=owned[uid]; if(c.party!=null) c.party.RemoveMember(c);
+                    c.Destroy(); if(!c.isDestroyed) throw new InvalidOperationException(T("unsafe_npc",c.Name));
+                    CharacterRegistry.Forget(d.ZoneId,uid);
+                }
+            });
+        }
+    }
+}
+
+// ===== Import/PartyService.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class PartyService
+    {
+        internal static void Validate(Chara leader,IEnumerable<Chara> owned,IEnumerable<Chara> desired)
+        {
+            var allowed=new HashSet<Chara>(owned);
+            Party p=leader==null?null:leader.party;
+            if(p!=null && (p==EClass.pc.party || p.leader!=leader || !EClass.game.parties.list.Contains(p) || p.members.Any(c=>!allowed.Contains(c)) || p.uidMembers.Any(uid=>!allowed.Any(c=>c.uid==uid)))) throw new InvalidOperationException(T("party_conflict"));
+            foreach(var c in desired.Where(c=>c!=null)) if(c.party!=null && c.party!=p) throw new InvalidOperationException(T("party_conflict"));
+        }
+        internal static void Sync(Chara leader,List<Chara> pets,Dictionary<int,Chara> owned)
+        {
+            Validate(leader,owned.Values,pets);
+            if(leader.isDead) return;
+            var party=leader.party ?? EClass.game.parties.Create(leader);
+            var desired=new HashSet<Chara>(pets.Where(c=>!c.isDead));
+            foreach(var c in party.members.ToList()) if(c!=leader && !desired.Contains(c)) party.RemoveMember(c);
+            foreach(var c in desired) if(c.party!=party) party.AddMemeber(c);
+        }
+        internal static void Disband(Party p)
+        {
+            foreach(var c in p.members.ToList()) p.RemoveMember(c);
+            p.SetLeader(null); p.uidMembers.Clear(); EClass.game.parties.list.Remove(p);
+        }
+    }
+}
+
+// ===== Models/CharacterData.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class CharacterData
+    {
+        public int Uid, Level, Exp, Feat, Age, X, Z, Skin, Fur, Material, MainElement, RarityLevel, DaysWithGod;
+        public string Id, Name, Alias, Race, Job, Faith, Portrait, Tone, BioJson, PccJson, GenesJson;
+        public bool Elemental, HasGearDna;
+        public List<int> Slots = new List<int>();
+        public List<int> Abilities;
+        public List<ElementData> Elements = new List<ElementData>();
+        public List<GearData> Gear = new List<GearData>();
+    }
+}
+
+// ===== Models/ElementData.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class ElementData { public int Id, Value, Exp, Potential, TempPotential; }
+}
+
+// ===== Models/GearData.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class GearData
+    {
+        public int Slot, Material, Level, GenLevel, RarityLevel, Enchant, Bless, Num, Skin, Dye;
+        public bool Dyed;
+        public string Id, AltName, DnaJson;
+        public List<int> Sockets;
+        public List<ElementData> Elements = new List<ElementData>();
+    }
+}
+
+// ===== Models/LandData.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class LandData
+    {
+        public string Name, Parent, Profile, Biome;
+        public int X, Y, Icon, Electricity;
+    }
+}
+
+// ===== Models/Options.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class Options
+    {
+        public bool Identity, Appearance, Build, Gear, Faith, Pets, Party, RemovePets, Residents, LandName, Map, Revive;
+        public static Options All() { return new Options { Identity=true, Appearance=true, Build=true, Gear=true, Faith=true, Pets=true, Party=true, Residents=true, LandName=true }; }
+    }
+    public sealed class Pending
+    {
+        public string Target, Key, Revision;
+        public Options Options;
+    }
+    public sealed class Journal
+    {
+        public string Target, SavePath, Backup, Operation, Phase;
+        public List<string> AffectedZones = new List<string>();
+        public List<string> CleanupZones = new List<string>();
+    }
+}
+
+// ===== Models/Snapshot.cs =====
+namespace AdventurersAcrossWorlds
+{
+    public sealed class Snapshot
+    {
+        public int Schema = 2;
+        public bool SourceCloud;
+        public string MapSha256;
+        public string Key, SourceSave, Revision, ExportedUtc;
+        public CharacterData Leader;
+        public List<CharacterData> Pets = new List<CharacterData>();
+        public List<CharacterData> Residents = new List<CharacterData>();
+        public LandData Land;
+        [JsonIgnore] public string TargetKey;
+        public bool IsCurrentSource() { return SourceSave==global::Game.id && (Schema==1 || SourceCloud==EClass.game.isCloud); }
+        [JsonIgnore] public string ZoneId { get { return "aaw_" + Hash(TargetKey + "/" + Key); } }
+    }
+}
+
+// ===== Plugin/ModSettings.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal sealed class ModSettings
+    {
+        internal enum UpdateMode { Custom, All, KeepExisting }
+        internal ConfigEntry<UpdateMode> Mode;
+        internal ConfigEntry<bool> ExportResidents, Identity, Appearance, Build, Gear, Faith, Pets, Party, Residents, LandName, RemovePets, Map, Revive;
+        internal ModSettings(ConfigFile c)
+        {
+            ExportResidents=c.Bind("Export","IncludeResidents",false);
+            Mode=c.Bind("Update","Mode",UpdateMode.Custom);
+            Identity=c.Bind("Update","Identity",true); Appearance=c.Bind("Update","Appearance",true); Build=c.Bind("Update","Build",true); Gear=c.Bind("Update","Equipment",true); Faith=c.Bind("Update","Faith",true);
+            Pets=c.Bind("Update","Pets",true); Party=c.Bind("Update","Party",true); Residents=c.Bind("Update","Residents",false); LandName=c.Bind("Update","LandName",true);
+            // New keys deliberately reset destructive options to off when upgrading from 0.1.
+            RemovePets=c.Bind("Special","RemoveMissingPets",false); Map=c.Bind("Special","ReplaceMap",false); Revive=c.Bind("Special","Revive",false);
+        }
+        internal Options Read()
+        {
+            Options o=Mode.Value==UpdateMode.All?Options.All():new Options();
+            if(Mode.Value==UpdateMode.Custom) { o.Identity=Identity.Value; o.Appearance=Appearance.Value; o.Build=Build.Value; o.Gear=Gear.Value; o.Faith=Faith.Value; o.Pets=Pets.Value; o.Party=Party.Value; o.Residents=Residents.Value; o.LandName=LandName.Value; }
+            o.RemovePets=RemovePets.Value; o.Map=Map.Value; o.Revive=Revive.Value; return o;
+        }
+    }
+}
+
+// ===== Plugin/Plugin.cs =====
+namespace AdventurersAcrossWorlds
+{
+    [BepInPlugin(Plugin.Guid,"Adventurers Across Worlds","0.2.0")]
+    public sealed class Plugin : BaseUnityPlugin, IModConfig
+    {
+        public const string Guid="net.naninu.savedataadventurer";
+        internal static Plugin Instance;
+        internal static string Root;
+        private Harmony harmony;
+        private ConfigUI ui;
+        private bool busy;
+        private void Awake()
+        {
+            Instance=this;
+            Root=Path.GetDirectoryName(Info.Location);
+            // Preserve the existing PackagePath setting for legacy map lookup only.
+            string legacy=Config.Bind("General","PackagePath","").Value;
+            if(!string.IsNullOrWhiteSpace(legacy)) Root=Path.GetFullPath(legacy);
+            ui=new ConfigUI(this,new ModSettings(Config));
+            harmony=new Harmony(Guid); harmony.PatchAll(typeof(Plugin).Assembly);
+            BaseModManager.SubscribeEvent("elin.game.pre_load",(Action)Transaction.OnPreLoad);
+            BaseModManager.SubscribeEvent("elin.game.post_load",(Action)Transaction.OnPostLoad);
+            BaseModManager.SubscribeEvent("elin.game.start_new",(Action)Transaction.OnPostLoad);
+            BaseModManager.SubscribeEvent("elin.game.post_save",(Action)Transaction.OnPostSave);
+            Logger.LogInfo("Adventurers Across Worlds 0.2.0");
+        }
+        private void OnDestroy()
+        {
+            BaseModManager.UnsubscribeEvent("elin.game.pre_load",(Action)Transaction.OnPreLoad);
+            BaseModManager.UnsubscribeEvent("elin.game.post_load",(Action)Transaction.OnPostLoad);
+            BaseModManager.UnsubscribeEvent("elin.game.start_new",(Action)Transaction.OnPostLoad);
+            BaseModManager.UnsubscribeEvent("elin.game.post_save",(Action)Transaction.OnPostSave);
+            if(harmony!=null) harmony.UnpatchSelf();
+            if(Instance==this) Instance=null;
+        }
+        internal static bool Ready()
+        {
+            return EClass.core!=null && EClass.core.IsGameStarted && EClass.game!=null && EClass.player!=null && EClass.pc!=null && EClass._zone!=null && !string.IsNullOrEmpty(Game.id) && !EClass.game.isLoading && !EClass.player.simulatingZone;
+        }
+        public void OnBuildConfig(UINote note) { ui.Build(note); }
+        internal void Run(Action action)
+        {
+            if(busy) return;
+            if(!Ready()) { Notify(T("load_save")); return; }
+            busy=true;
+            try { action(); }
+            catch(Exception ex) { LogError(ex); Notify(T("operation_failed",ex.Message)); }
+            finally { busy=false; }
+        }
+        internal void Confirm(string text,Action action)
+        {
+            if(!Ready()) { Notify(T("load_save")); return; }
+            var game=EClass.game; string target=TargetKey;
+            Dialog.YesNo(text,()=>EClass.core.actionsNextFrame.Add(()=>Run(()=>
+            {
+                if(EClass.game!=game || TargetKey!=target) throw new InvalidOperationException(T("save_changed"));
+                action();
+            })));
+        }
+        internal static void LogError(Exception ex) { if(Instance!=null) Instance.Logger.LogError(ex); }
+        internal static void Notify(string text)
+        {
+            if(EClass.core!=null && EClass.core.actionsNextFrame!=null) EClass.core.actionsNextFrame.Add(()=>Dialog.Ok(text,null));
+            else if(EClass.core!=null) Dialog.Ok(text,null);
+        }
+    }
+}
+
+// ===== Recovery/Transaction.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class Transaction
+    {
+        private static bool executing, internalSave, reloaded;
+        private static Game appliedGame;
+        private static bool SameAppliedGame { get { return appliedGame!=null && ReferenceEquals(appliedGame,EClass.game) && !reloaded; } }
+        internal static bool Exists { get { return EClass.game!=null && !string.IsNullOrEmpty(Game.id) && !string.IsNullOrEmpty(CorePath.modData) && File.Exists(JournalPath); } }
+        internal static void RequireIdle()
+        {
+            if(EClass.game.isCloud) throw new InvalidOperationException(T("cloud_unsupported"));
+            if(executing || Exists) throw new InvalidOperationException(T("transaction_pending"));
+        }
+        internal static void Execute(string operation,IEnumerable<string> affected,IEnumerable<string> cleanup,Action mutate)
+        {
+            RequireIdle();
+            var ids=affected.Distinct().ToList();
+            executing=true; reloaded=false; appliedGame=EClass.game;
+            Journal j=null;
+            try
+            {
+                internalSave=true;
+                if(!EClass.game.Save(false,true)) throw new IOException(T("backup_failed"));
+                internalSave=false;
+                string backup=BackupService.Create(ids);
+                j=new Journal { Target=TargetKey,SavePath=Path.GetFullPath(GameIO.pathCurrentSave),Backup=backup,Operation=operation,Phase="Applying",AffectedZones=ids,CleanupZones=cleanup.Distinct().ToList() };
+                WriteJson(JournalPath,j);
+                mutate();
+                j.Phase="AwaitingSave"; WriteJson(JournalPath,j);
+                Plugin.Notify(T("awaiting_save",backup));
+            }
+            catch
+            {
+                if(j!=null && File.Exists(JournalPath))
+                {
+                    j.Phase="RecoveryRequired";
+                    try { WriteJson(JournalPath,j); } catch(Exception ex) { Plugin.LogError(ex); }
+                }
+                throw;
+            }
+            finally { internalSave=false; executing=false; }
+        }
+        internal static Journal Read()
+        {
+            var j=ReadJson<Journal>(JournalPath);
+            if(j==null || j.Target!=TargetKey || j.SavePath!=Path.GetFullPath(GameIO.pathCurrentSave) || j.AffectedZones==null || j.CleanupZones==null) throw new InvalidDataException(T("invalid_data"));
+            foreach(string id in j.AffectedZones.Concat(j.CleanupZones)) CheckZoneId(id);
+            string backupRoot=Path.GetFullPath(Path.Combine(DataRoot,"Backups",TargetKey))+Path.DirectorySeparatorChar;
+            if(!Path.GetFullPath(j.Backup).StartsWith(backupRoot,StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException(T("unsafe_path"));
+            return j;
+        }
+        internal static bool AllowSave(bool auto)
+        {
+            if(internalSave) return true;
+            if(executing) return false;
+            if(!Exists) return true;
+            try { var j=Read(); if(j.Phase=="AwaitingSave" && SameAppliedGame && !auto) return true; if(j.Phase=="Committed") return true; }
+            catch(Exception ex) { Plugin.LogError(ex); }
+            if(!auto) Plugin.Notify(T("save_blocked")); return false;
+        }
+        internal static void OnSaveResult(bool result)
+        {
+            if(internalSave || !Exists || result) return;
+            try { var j=Read(); if(j.Phase=="AwaitingSave") { j.Phase="RecoveryRequired"; WriteJson(JournalPath,j); } }
+            catch(Exception ex) { Plugin.LogError(ex); }
+        }
+        internal static void OnPostSave()
+        {
+            if(internalSave || !Exists || !SameAppliedGame) return;
+            try
+            {
+                var j=Read(); if(j.Phase!="AwaitingSave") return;
+                j.Phase="Committed"; WriteJson(JournalPath,j);
+                Finish(j);
+            }
+            catch(Exception ex) { Plugin.LogError(ex); Plugin.Notify(T("cleanup_failed")); }
+        }
+        internal static void Finish(Journal j)
+        {
+            if(j.Phase!="Committed") throw new InvalidOperationException(T("transaction_pending"));
+            foreach(string id in j.CleanupZones)
+            {
+                if(EClass.game.spatials.Find(id)!=null) throw new InvalidOperationException(T("zone_mismatch"));
+                DeleteFile(BookPath(id)); DeleteFile(MapPath(id));
+            }
+            if(File.Exists(PendingPath))
+            {
+                var p=ReadJson<Pending>(PendingPath); CheckKey(p.Key);
+                if(p.Target==TargetKey && j.AffectedZones.Contains("aaw_"+Hash(TargetKey+"/"+p.Key))) DeleteFile(PendingPath);
+            }
+            DeleteFile(JournalPath); reloaded=false; appliedGame=null;
+            Plugin.Notify(T("committed"));
+        }
+        internal static void OnPreLoad() { reloaded=true; executing=false; internalSave=false; }
+        internal static void OnPostLoad()
+        {
+            if(!Plugin.Ready()) return;
+            if(Exists) { reloaded=true; Plugin.Notify(T("transaction_pending")); }
+            else { reloaded=false; if(File.Exists(PendingPath)) Plugin.Notify(T("pending_ready")); }
+        }
+        internal static void Recover()
+        {
+            var j=Read();
+            if(j.Phase=="Committed") { Finish(j); return; }
+            if(appliedGame!=null && ReferenceEquals(appliedGame,EClass.game)) throw new InvalidOperationException(T("reload_first"));
+            string original=Path.Combine(j.Backup,"Save","game.txt"), current=Path.Combine(GameIO.pathCurrentSave,"game.txt");
+            if(!File.Exists(original) || !File.Exists(current) || !BackupService.MatchesSave(j.Backup,GameIO.pathCurrentSave)) throw new InvalidOperationException(T("restore_backup",j.Backup));
+            BackupService.RestoreGenerated(j);
+            DeleteFile(JournalPath); reloaded=false; appliedGame=null;
+            Plugin.Notify(T("recovered"));
+        }
+    }
+    [HarmonyPatch(typeof(Game),nameof(Game.Save),new Type[]{typeof(bool),typeof(bool)})]
+    internal static class SaveGuard
+    {
+        private static bool Prefix(bool isAutoSave,ref bool __result,out bool __state)
+        { __state=Transaction.AllowSave(isAutoSave); if(__state) return true; __result=false; return false; }
+        private static void Postfix(bool __result,bool __state) { if(__state && !__result) Transaction.OnSaveResult(false); }
+        private static Exception Finalizer(Exception __exception,bool __state)
+        { if(__state && __exception!=null) Transaction.OnSaveResult(false); return __exception; }
+    }
+}
+
+// ===== Storage/BackupService.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class BackupService
+    {
+        internal static string Create(IEnumerable<string> zones)
+        {
+            string folder=Path.Combine(DataRoot,"Backups",TargetKey,DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff")+"_"+System.Guid.NewGuid().ToString("N"));
+            string save=GameIO.pathCurrentSave;
+            if(!File.Exists(Path.Combine(save,"game.txt")) || !File.Exists(Path.Combine(save,"index.txt"))) throw new IOException(T("backup_failed"));
+            CopyDirIfExists(save,Path.Combine(folder,"Save"));
+            foreach(string id in zones.Distinct())
+            {
+                CheckZoneId(id);
+                foreach(string path in new[]{MapPath(id),BookPath(id)}) if(File.Exists(path))
+                {
+                    string dest=Path.Combine(folder,"Generated",Path.GetFileName(path)); Directory.CreateDirectory(Path.GetDirectoryName(dest)); File.Copy(path,dest);
+                }
+            }
+            WriteJson(Path.Combine(folder,"backup.json"),new { SavePath=Path.GetFullPath(save), Target=TargetKey, Zones=zones.Distinct().ToArray(), GameHash=FileHash(Path.Combine(save,"game.txt")) });
+            return folder;
+        }
+        internal static string FileHash(string path)
+        { using(var stream=File.OpenRead(path)) using(var sha=SHA256.Create()) return Convert.ToBase64String(sha.ComputeHash(stream)); }
+        // Compare the persisted save tree, not only game.txt: OnBeforeSave can write maps
+        // before game.txt is written. Temp is reset by the native loader.
+        private static Dictionary<string,string> PersistedFiles(string root)
+        {
+            string full=Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar)+Path.DirectorySeparatorChar;
+            var result=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string file in Directory.GetFiles(full,"*",SearchOption.AllDirectories))
+            {
+                string relative=file.Substring(full.Length).Replace('\\','/');
+                if(relative.StartsWith("Temp/",StringComparison.OrdinalIgnoreCase)) continue;
+                result.Add(relative,file);
+            }
+            return result;
+        }
+        internal static bool MatchesSave(string backup,string current)
+        {
+            var a=PersistedFiles(Path.Combine(backup,"Save")); var b=PersistedFiles(current);
+            return a.Count==b.Count && a.All(pair=>b.ContainsKey(pair.Key) && FileHash(pair.Value)==FileHash(b[pair.Key]));
+        }
+        internal static void RestoreGenerated(Journal j)
+        {
+            foreach(string id in j.AffectedZones)
+            {
+                foreach(string path in new[]{MapPath(id),BookPath(id)})
+                {
+                    string backup=Path.Combine(j.Backup,"Generated",Path.GetFileName(path));
+                    if(File.Exists(backup)) AtomicWrite(path,tmp=>File.Copy(backup,tmp));
+                    else DeleteFile(path);
+                }
+            }
+        }
+    }
+}
+
+// ===== Storage/ExportStore.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ExportStore
+    {
+        internal static List<Snapshot> ListExports()
+        {
+            var result = new List<Snapshot>();
+            if (!Directory.Exists(Exports)) return result;
+            foreach (var dir in Directory.GetDirectories(Exports))
+            {
+                string key = Path.GetFileName(dir);
+                if (!File.Exists(Path.Combine(dir,"manifest.json"))) continue;
+                try { result.Add(Read(key)); } catch (Exception ex) { Plugin.LogError(ex); }
+            }
+            return result.OrderByDescending(x=>x.ExportedUtc).ToList();
+        }
+        internal static Snapshot Read(string key)
+        {
+            var d = ReadJson<Snapshot>(Path.Combine(ExportFolder(key),"manifest.json"));
+            if (d == null || (d.Schema != 1 && d.Schema != 2) || d.Key != key || string.IsNullOrEmpty(d.SourceSave) || (d.Schema==1?Hash(d.SourceSave):Hash((d.SourceCloud?"cloud/":"local/")+d.SourceSave)) != key || d.Leader == null || d.Land == null || d.Pets == null || d.Residents == null || string.IsNullOrEmpty(d.Revision) || d.Revision.Length != 32 || d.Revision.Any(c=>!Uri.IsHexDigit(c))) throw new InvalidDataException(T("invalid_data"));
+            if (new[]{d.Leader}.Concat(d.Pets).Concat(d.Residents).Any(c=>c==null || c.Uid<=0) || new[]{d.Leader}.Concat(d.Pets).Concat(d.Residents).GroupBy(c=>c.Uid).Any(g=>g.Count()!=1)) throw new InvalidDataException(T("invalid_data"));
+            if(d.Schema==2 && string.IsNullOrEmpty(d.MapSha256)) throw new InvalidDataException(T("invalid_data"));
+            return d;
+        }
+    }
+}
+
+// ===== Storage/Storage.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class Storage
+    {
+        internal const string Prefix = "net.naninu.savedataadventurer/";
+        internal static string DataRoot { get { return Path.Combine(CorePath.modData, "AdventurersAcrossWorlds"); } }
+        internal static string GeneratedRoot { get { return Path.Combine(CorePath.rootMod, "AdventurersAcrossWorlds_Generated"); } }
+        internal static string Exports { get { return Path.Combine(DataRoot, "Exports"); } }
+        internal static string TargetKey { get { return Hash((EClass.game.isCloud ? "cloud/" : "local/") + Game.id); } }
+        internal static string SaveRoot { get { return Path.Combine(DataRoot, "Saves", TargetKey); } }
+        internal static string PendingPath { get { return Path.Combine(SaveRoot, "pending.json"); } }
+        internal static string JournalPath { get { return Path.Combine(SaveRoot, "journal.json"); } }
+        internal static string ExportFolder(string key) { CheckKey(key); return Path.Combine(Exports, key); }
+        internal static string ExportMapPath(Snapshot d) { return Path.Combine(ExportFolder(d.Key), "revisions", d.Revision + ".z"); }
+        internal static string MapPath(string id) { CheckZoneId(id); return Path.Combine(GeneratedRoot, "Map", id + ".z"); }
+        internal static string BookPath(string id) { CheckZoneId(id); return Path.Combine(GeneratedRoot, "LangMod", "EN", id + ".xlsx"); }
+        internal static void CheckZoneId(string id) { if (id == null || !id.StartsWith("aaw_", StringComparison.Ordinal)) throw new InvalidDataException("Invalid AAW zone ID"); CheckKey(id.Substring(4)); }
+        internal static string Hash(string value)
+        { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(value ?? ""))).Replace("-", "").ToLowerInvariant().Substring(0,24); }
+        internal static void CheckKey(string key)
+        { if (key == null || key.Length != 24 || key.Any(c => !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f'))) throw new InvalidDataException(T("invalid_data")); }
+        internal static TData ReadJson<TData>(string path)
+        {
+            if (new FileInfo(path).Length > 128L * 1024 * 1024) throw new InvalidDataException(T("invalid_data"));
+            return JsonConvert.DeserializeObject<TData>(File.ReadAllText(path), new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.None, MaxDepth = 128 });
+        }
+        internal static void WriteJson(string path, object value) { AtomicWrite(path, tmp => File.WriteAllText(tmp, JsonConvert.SerializeObject(value, Formatting.Indented), new UTF8Encoding(false))); }
+        internal static void AtomicWrite(string path, Action<string> write)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string tmp = path + ".tmp-" + System.Guid.NewGuid().ToString("N");
+            try { write(tmp); if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path); }
+            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        }
+        internal static void CopyDirIfExists(string from, string to)
+        {
+            if (!Directory.Exists(from)) return;
+            if ((File.GetAttributes(from) & FileAttributes.ReparsePoint) != 0) throw new IOException(T("unsafe_path"));
+            Directory.CreateDirectory(to);
+            foreach (var file in Directory.GetFiles(from))
+            {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new IOException(T("unsafe_path"));
+                File.Copy(file, Path.Combine(to, Path.GetFileName(file)), true);
+            }
+            foreach (var dir in Directory.GetDirectories(from)) CopyDirIfExists(dir, Path.Combine(to, Path.GetFileName(dir)));
+        }
+        internal static void DeleteFile(string path) { if (File.Exists(path)) File.Delete(path); }
+        internal static readonly JsonSerializerSettings SafeGameJson = new JsonSerializerSettings
+        { TypeNameHandling = TypeNameHandling.None, PreserveReferencesHandling = PreserveReferencesHandling.Objects, NullValueHandling = NullValueHandling.Ignore, ContractResolver = ShouldSerializeContractResolver.Instance, MaxDepth=128 };
+        internal static string Pack<TData>(TData value) { return ReferenceEquals(value,null) ? null : JsonConvert.SerializeObject(value, SafeGameJson); }
+        internal static TData Unpack<TData>(string json, TData typeHint) { return string.IsNullOrEmpty(json) ? default(TData) : JsonConvert.DeserializeObject<TData>(json, SafeGameJson); }
+    }
+}
+
+// ===== UI/ConfigUI.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal sealed class ConfigUI
+    {
+        private readonly Plugin plugin;
+        private readonly ModSettings settings;
+        private string selectedExport,selectedZone;
+        internal ConfigUI(Plugin p,ModSettings s) { plugin=p; settings=s; }
+        private static void Toggle(UINote n,string key,ConfigEntry<bool> c) { n.AddToggle(T(key),c.Value,v=>c.Value=v); }
+        internal void Build(UINote n)
+        {
+            n.AddHeader(T("title")); n.AddText(T("intro"));
+            if(!Plugin.Ready()) { n.AddText(T("load_save")); return; }
+            n.AddTopic(T("data_path"),DataRoot);
+            if(Transaction.Exists)
+            {
+                n.AddHeader(T("recovery"));
+                try
+                {
+                    var j=Transaction.Read(); n.AddTopic(T("state"),T("phase_"+j.Phase)); n.AddTopic(T("backup"),j.Backup);
+                    n.AddText(T("recovery_help"));
+                    n.AddButton(T("save_commit"),()=>plugin.Run(()=> { if(!EClass.game.Save(false,false)) throw new IOException(T("save_blocked")); }));
+                    n.AddButton(T("recover"),()=>plugin.Confirm(T("recover_confirm"),Transaction.Recover));
+                }
+                catch(Exception ex) { n.AddText(T("operation_failed",ex.Message)); }
+                return;
+            }
+            n.AddHeader(T("export")); Toggle(n,"include_residents",settings.ExportResidents);
+            n.AddButton(T("export_button"),()=>plugin.Confirm(T("export_confirm"),()=>
+            {
+                var d=ExportService.Export(settings.ExportResidents.Value); selectedExport=d.Key;
+                Plugin.Notify(T("export_done",d.Leader.Name,d.Land.Name,d.Pets.Count.ToString(),d.Residents.Count.ToString()));
+            }));
+            n.AddHeader(T("import"));
+            if(EClass.game.isCloud) { n.AddText(T("cloud_unsupported")); return; }
+            if(File.Exists(PendingPath))
+            {
+                n.AddText(T("pending_ready"));
+                n.AddButton(T("resume"),()=>plugin.Run(()=>
+                {
+                    var p=ReadJson<Pending>(PendingPath); var d=ExportStore.Read(p.Key);
+                    if(p.Target!=TargetKey || p.Revision!=d.Revision) throw new InvalidOperationException(T("pending_changed"));
+                    var plan=ImportPlanner.Build(d,p.Options);
+                    plugin.Confirm(plan.Preview(),ImportService.Resume);
+                }));
+                n.AddButton(T("cancel_pending"),()=>plugin.Confirm(T("cancel_confirm"),ImportService.CancelPending));
+            }
+            var exports=ExportStore.ListExports().Where(d=>!d.IsCurrentSource()).ToList();
+            if(exports.Count==0) n.AddText(T("no_exports"));
+            else
+            {
+                int index=Math.Max(0,exports.FindIndex(d=>d.Key==selectedExport)); selectedExport=exports[index].Key;
+                var names=exports.Select(d=>d.Leader.Name+" / "+d.Land.Name+" / "+d.Key.Substring(0,8)).ToList();
+                n.AddDropdown(T("target")).SetList(index,names,(s,i)=>s,(i,s)=>selectedExport=exports[i].Key,false);
+            }
+            var modes=new List<string>{T("mode_custom"),T("mode_all"),T("mode_keep")};
+            int mode=(int)settings.Mode.Value; if(mode<0 || mode>=modes.Count) mode=0;
+            n.AddDropdown(T("mode")).SetList(mode,modes,(s,i)=>s,(i,s)=>settings.Mode.Value=(ModSettings.UpdateMode)i,false);
+            n.AddText(T("normal_help"));
+            Toggle(n,"identity",settings.Identity); Toggle(n,"appearance",settings.Appearance); Toggle(n,"build",settings.Build); Toggle(n,"gear",settings.Gear); Toggle(n,"faith",settings.Faith);
+            Toggle(n,"pets",settings.Pets); Toggle(n,"party",settings.Party); Toggle(n,"residents",settings.Residents); Toggle(n,"land_name",settings.LandName);
+            n.AddHeader(T("special")); Toggle(n,"remove_pets",settings.RemovePets); Toggle(n,"replace_map",settings.Map); Toggle(n,"revive",settings.Revive); n.AddText(T("special_help"),FontColor.Passive);
+            if(exports.Count>0) n.AddButton(T("import_button"),()=>plugin.Run(()=>
+            {
+                string key=selectedExport; Options o=settings.Read(); var d=ExportStore.Read(key); string revision=d.Revision;
+                Transaction.RequireIdle(); var plan=ImportPlanner.Build(d,o);
+                plugin.Confirm(plan.Preview(),()=> { if(ExportStore.Read(key).Revision!=revision) throw new InvalidOperationException(T("pending_changed")); ImportService.Request(key,o); });
+            }));
+            n.AddHeader(T("uninstall"));
+            var zones=UninstallService.Zones();
+            if(UninstallService.LegacyZones().Count>0) n.AddText(T("legacy_notice"));
+            if(zones.Count==0) n.AddText(T("no_zones"));
+            else
+            {
+                int i=Math.Max(0,zones.FindIndex(z=>z.id==selectedZone)); selectedZone=zones[i].id;
+                var names=zones.Select(z=>z.Name+" / "+z.id).ToList();
+                n.AddDropdown(T("zone_target")).SetList(i,names,(s,k)=>s,(k,s)=>selectedZone=zones[k].id,false);
+                n.AddButton(T("remove_one"),()=>plugin.Run(()=>
+                {
+                    var z=EClass.game.spatials.Find(selectedZone); if(z==null) throw new InvalidOperationException(T("no_zones"));
+                    var list=new List<Zone>{z}; plugin.Confirm(UninstallService.Preview(list),()=>UninstallService.Remove(list));
+                }));
+                n.AddButton(T("remove_all"),()=>plugin.Run(()=>
+                {
+                    var list=UninstallService.Zones(); plugin.Confirm(UninstallService.Preview(list),()=>UninstallService.Remove(list));
+                }));
+            }
+            n.AddText(T("uninstall_help"));
+            n.AddButton(T("open_folder"),()=>plugin.Run(()=> { Directory.CreateDirectory(DataRoot); System.Diagnostics.Process.Start("explorer.exe","\""+DataRoot+"\""); }));
+            n.AddText(T("reopen_ui"));
+        }
+    }
+}
+
+// ===== UI/Localization.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class Localization
+    {
+        internal static string T(string key,params string[] args)
+        {
+            string id="aaw_"+key;
+            if(args==null || args.Length==0) return Lang.Get(id);
+            // Use Elin's native #1..#5 substitution. Never pass a null first argument.
+            var a=new string[5]; for(int i=0;i<Math.Min(args.Length,5);i++) a[i]=args[i]??"";
+            return Lang.Parse(id,a[0]??"",a[1],a[2],a[3],a[4]);
+        }
+    }
+}
+
+// ===== Uninstall/UninstallService.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class UninstallService
+    {
+        internal static List<Zone> Zones()
+        {
+            return EClass.game.spatials.Zones.Where(z=>z is Zone_SaveDataAdventurer && z.id.StartsWith("aaw_",StringComparison.Ordinal)).OrderBy(z=>z.Name).ToList();
+        }
+        internal static List<Zone> LegacyZones()
+        { return EClass.game.spatials.Zones.Where(z=>z is Zone_SaveDataAdventurer && z.id.StartsWith("sda_",StringComparison.Ordinal)).ToList(); }
+        private static Dictionary<int,Chara> Check(Zone z)
+        {
+            CheckZoneId(z.id); int uid;
+            if(!(z is Zone_SaveDataAdventurer) || !EClass.player.dialogFlags.TryGetValue(CharacterRegistry.ZoneKey(z.id),out uid) || uid!=z.uid || z.IsPCFaction || z.branch!=null || z.IsActiveZone || EClass._zone.GetTopZone()==z || EClass.pc.homeZone==z || EClass.player.nextZone==z || z.children.Count>0 || z.subset!=null || EClass.player.uidSpawnZone==z.uid) throw new InvalidOperationException(T("unsafe_zone"));
+            if(EClass.game.spatials.map.Values.Any(s=>s!=z && s.connections!=null && s.connections.Contains(z))) throw new InvalidOperationException(T("unsafe_zone"));
+            var owned=CharacterRegistry.Members(z.id,z); var allowed=new HashSet<Chara>(owned.Values);
+            foreach(var c in EClass.game.cards.globalCharas.Values)
+            {
+                if(!allowed.Contains(c) && (allowed.Any(m=>m.uid==c.c_uidMaster) || c.homeZone==z || c.currentZone==z || (c.global!=null && c.global.transition!=null && c.global.transition.uidLastZone==z.uid))) throw new InvalidOperationException(T("foreign_npc",c.Name));
+            }
+            foreach(var c in allowed)
+            {
+                CharacterRegistry.CheckNpc(c);
+                if(c.currentZone!=z && c.currentZone!=null) throw new InvalidOperationException(T("unsafe_npc",c.Name));
+                if(c.party!=null && (c.party==EClass.pc.party || !allowed.Contains(c.party.leader) || c.party.members.Any(m=>!allowed.Contains(m)) || c.party.uidMembers.Any(i=>!allowed.Any(m=>m.uid==i)))) throw new InvalidOperationException(T("party_conflict"));
+            }
+            foreach(var party in EClass.game.parties.list)
+                if((party.uidMembers.Any(i=>allowed.Any(c=>c.uid==i)) || allowed.Any(c=>c.uid==party.uidLeader)) && (party.leader==null || !allowed.Contains(party.leader) || party.uidMembers.Any(i=>!allowed.Any(c=>c.uid==i && c.party==party)) || party.leader.party!=party)) throw new InvalidOperationException(T("party_conflict"));
+            return owned;
+        }
+        internal static string Preview(List<Zone> zones)
+        {
+            Transaction.RequireIdle(); if(zones.Count==0) throw new InvalidOperationException(T("no_zones"));
+            int count=zones.Sum(z=>Check(z).Count);
+            return T("uninstall_preview",zones.Count.ToString(),count.ToString())+"\n"+string.Join("\n",zones.Select(z=>z.Name))+"\n"+T("backup_notice");
+        }
+        internal static void Remove(List<Zone> zones)
+        {
+            Preview(zones); var ids=zones.Select(z=>z.id).ToList();
+            Transaction.Execute("uninstall",ids,ids,()=>
+            {
+                var targets=ids.Select(id=>EClass.game.spatials.Find(id)).ToList();
+                if(targets.Any(z=>z==null)) throw new InvalidOperationException(T("zone_mismatch"));
+                if(!EClass.world.region.elomap.initialized) EClass.scene.elomapActor.Initialize(EClass.world.region.elomap);
+                var groups=targets.ToDictionary(z=>z,z=>Check(z));
+                foreach(var z in targets)
+                {
+                    var owned=groups[z];
+                    foreach(var party in EClass.game.parties.list.Where(p=>owned.Values.Any(c=>c.uid==p.uidLeader || p.uidMembers.Contains(c.uid))).ToList()) PartyService.Disband(party);
+                    foreach(var c in owned.Values) { c.Destroy(); if(!c.isDestroyed) throw new InvalidOperationException(T("unsafe_npc",c.Name)); }
+                    foreach(string key in EClass.player.dialogFlags.Keys.Where(k=>k.StartsWith(CharacterRegistry.Group(z.id),StringComparison.Ordinal)).ToList()) EClass.player.dialogFlags.Remove(key);
+                    // Clear native player travel pointers that can otherwise refer to a removed zone.
+                    var player=EClass.player;
+                    if(player.uidLastZone==z.uid) player.uidLastZone=0;
+                    if(player.uidLastTravelZone==z.uid) player.uidLastTravelZone=0;
+                    if(player.uidLastTown==z.uid) player.uidLastTown=0;
+                    if(player.uidLastShippedZone==z.uid) player.uidLastShippedZone=0;
+                    if(player.uidSpawnZone==z.uid) throw new InvalidOperationException(T("unsafe_zone"));
+                    z.Destroy(); if(EClass.game.spatials.Find(z.id)!=null) throw new InvalidOperationException(T("unsafe_zone"));
+                }
+            });
+        }
+    }
+}
+
+// ===== Validation/CharacterValidator.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class CharacterValidator
+    {
+        internal static void ValidateForApply(CharacterData d, Chara c, Options opt, bool first)
+        {
+            bool fresh = c == null;
+            if (c != null) CharacterRegistry.CheckNpc(c);
+            Validate(d, fresh || opt.Build, fresh || opt.Gear, fresh || opt.Faith);
+            if (c == null) return;
+            if (c.id != d.Id) throw new InvalidOperationException(d.Name + T("base_changed"));
+            bool oldDna = c.body.slots.Any(x => x.thing != null && x.thing.c_DNA != null);
+            if (opt.Build != opt.Gear && (oldDna || d.Gear.Any(g=>g!=null && !string.IsNullOrEmpty(g.DnaJson)))) throw new InvalidOperationException(d.Name + T("dna_pair"));
+            if (opt.Build && !opt.Gear && (c.race.id != d.Race || !c.body.slots.Select(x => x.elementId).SequenceEqual(d.Slots)))
+                throw new InvalidOperationException(d.Name + T("race_pair"));
+            if (opt.Gear && !opt.Build && !c.body.slots.Select(x => x.elementId).SequenceEqual(d.Slots))
+                throw new InvalidOperationException(d.Name + T("slot_pair"));
+        }
+
+        internal static void Validate(CharacterData c, bool build, bool gear, bool faith)
+        {
+            if (c == null || c.Uid <= 0 || string.IsNullOrEmpty(c.Id) || !EClass.sources.charas.map.ContainsKey(c.Id)) throw new InvalidDataException(T("missing_chara") + (c == null ? "null" : c.Id));
+            if (c.Gear == null || c.Slots == null) throw new InvalidDataException(T("invalid_data"));
+            if (build)
+            {
+                if(string.IsNullOrEmpty(c.Race) || string.IsNullOrEmpty(c.Job)) throw new InvalidDataException(T("invalid_data"));
+                var genes=Unpack<CharaGenes>(c.GenesJson,null);
+                if(genes!=null) { if(genes.items==null) throw new InvalidDataException(T("invalid_data")); foreach(var dna in genes.items) CheckDna(dna); }
+                if(c.Abilities!=null && c.Abilities.Any(id=>id==int.MinValue || !EClass.sources.elements.map.ContainsKey(Math.Abs(id)))) throw new InvalidDataException(T("invalid_data"));
+                if (!EClass.sources.races.map.ContainsKey(c.Race) || !EClass.sources.jobs.map.ContainsKey(c.Job) || !EClass.sources.materials.map.ContainsKey(c.Material)) throw new InvalidDataException(c.Name + T("missing_build"));
+                if (c.Level < 1 || c.Level > Chara.LevelLimit || c.Slots == null || c.Slots.Count == 0) throw new InvalidDataException(c.Name + T("invalid_build"));
+                CheckElements(c.Elements);
+                foreach (int id in c.Slots) if (!EClass.sources.elements.map.ContainsKey(id)) throw new InvalidDataException(T("missing_slot") + id);
+                if (c.MainElement != 0 && !EClass.sources.elements.map.ContainsKey(c.MainElement)) throw new InvalidDataException(T("missing_element") + c.MainElement);
+            }
+            if (gear)
+            {
+                var slots = new HashSet<int>();
+                foreach (var t in c.Gear)
+                {
+                    if (t == null || t.Slot < 0 || t.Slot >= c.Slots.Count || !slots.Add(t.Slot) || string.IsNullOrEmpty(t.Id) || !EClass.sources.things.map.ContainsKey(t.Id) || !EClass.sources.materials.map.ContainsKey(t.Material)) throw new InvalidDataException(c.Name + T("invalid_gear") + (t==null?"null":t.Id));
+                    CheckElements(t.Elements);
+                    if(t.Num<1 || t.GenLevel<0 || !Enum.IsDefined(typeof(BlessedState),(BlessedState)t.Bless)) throw new InvalidDataException(T("invalid_data"));
+                    if(!string.IsNullOrEmpty(t.DnaJson)) CheckDna(Unpack<DNA>(t.DnaJson,null));
+                }
+            }
+            if(!string.IsNullOrEmpty(c.BioJson)) Unpack<Biography>(c.BioJson,null);
+            if(!string.IsNullOrEmpty(c.PccJson)) Unpack(c.PccJson,EClass.pc.pccData);
+            if (faith && !string.IsNullOrEmpty(c.Faith) && !EClass.game.religions.dictAll.ContainsKey(c.Faith)) throw new InvalidDataException(T("missing_faith") + c.Faith);
+        }
+
+        private static void CheckDna(DNA dna)
+        {
+            if(dna==null || dna.ints==null || dna.ints.Length<6 || dna.vals==null || dna.vals.Count%2!=0) throw new InvalidDataException(T("invalid_data"));
+            if(dna.type!=DNA.Type.Brain) for(int i=0;i<dna.vals.Count;i+=2) if(!EClass.sources.elements.map.ContainsKey(dna.vals[i])) throw new InvalidDataException(T("missing_element")+dna.vals[i]);
+        }
+        private static void CheckElements(List<ElementData> list)
+        {
+            if (list == null) throw new InvalidDataException(T("missing_stats"));
+            var seen = new HashSet<int>();
+            foreach (var e in list) if (e==null || !seen.Add(e.Id) || !EClass.sources.elements.map.ContainsKey(e.Id)) throw new InvalidDataException(T("invalid_element") + (e==null?"null":e.Id.ToString()));
+        }
+    }
+}
+
+// ===== Validation/MapValidator.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class MapValidator
+    {
+        // Structural checks only: native Elin deserialization is not a sandbox.
+        internal static void ValidateSnapshot(Snapshot d)
+        {
+            string path=ExportMapPath(d); Validate(path);
+            if(!string.IsNullOrEmpty(d.MapSha256) && BackupService.FileHash(path)!=d.MapSha256) throw new InvalidDataException(T("map_changed"));
+        }
+        internal static void Validate(string path)
+        {
+            if (!File.Exists(path)) throw new FileNotFoundException(T("invalid_map"),path);
+            var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            long total=0;
+            using(var stream=File.OpenRead(path)) using(var zip=new ZipArchive(stream,ZipArchiveMode.Read))
+            {
+                if(zip.Entries.Count>20000) throw new InvalidDataException(T("invalid_map"));
+                foreach(var entry in zip.Entries)
+                {
+                    string n=entry.FullName.Replace('\\','/');
+                    string[] parts=n.TrimEnd('/').Split('/');
+                    if(n.StartsWith("/",StringComparison.Ordinal) || parts.Any(p=>p.Length==0 || p=="." || p==".." || p.IndexOfAny(Path.GetInvalidFileNameChars())>=0 || p.Contains(":") || p.EndsWith(".") || p.EndsWith(" ")) || !seen.Add(n.TrimEnd('/')) || ((entry.ExternalAttributes >> 16)&0xF000)==0xA000)
+                        throw new InvalidDataException(T("unsafe_path"));
+                    total=checked(total+entry.Length);
+                    if(entry.Length>512L*1024*1024 || total>2L*1024*1024*1024) throw new InvalidDataException(T("invalid_map"));
+                }
+                if(!seen.Contains("map") || !seen.Contains("meta") || !seen.Contains("export")) throw new InvalidDataException(T("invalid_map"));
+            }
+            if(!Zone.IsImportValid(path)) throw new InvalidDataException(T("invalid_map"));
+        }
+    }
+}
+
+// ===== Zone/ZoneRegistry.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ZoneRegistry
+    {
+        private const string GeneratedId="net.naninu.aaw.generated";
+        internal static void EnsurePackage()
+        {
+            string path=Path.Combine(GeneratedRoot,"package.xml");
+            if(File.Exists(path))
+            {
+                if((string)XDocument.Load(path).Root.Element("id")!=GeneratedId) throw new InvalidOperationException(T("package_collision"));
+                return;
+            }
+            if(Directory.Exists(GeneratedRoot) && Directory.GetFileSystemEntries(GeneratedRoot).Length>0) throw new InvalidOperationException(T("package_collision"));
+            AtomicWrite(path,tmp=>new XDocument(new XElement("Meta",new XElement("title","Adventurers Across Worlds - Generated Data"),new XElement("id",GeneratedId),new XElement("author","AAW"),new XElement("loadPriority",100),new XElement("description","Locally generated AAW zones. Do not publish."),new XElement("tags","General"))).Save(tmp));
+        }
+        internal static Region RegionFor(Snapshot d)
+        {
+            var region=EClass.game.spatials.Find(d.Land.Parent) as Region;
+            if(region==null || region!=EClass.world.region) throw new InvalidOperationException(T("missing_region"));
+            return region;
+        }
+        internal static void CheckLocation(Snapshot d,Zone existing)
+        {
+            var region=RegionFor(d);
+            if(existing!=null) { if(existing.parent!=region) throw new InvalidOperationException(T("zone_mismatch")); return; }
+            if(region.children.Any(s=>s.x==d.Land.X && s.y==d.Land.Y)) throw new InvalidOperationException(T("coordinate_collision",d.Land.X.ToString(),d.Land.Y.ToString()));
+            if(!region.elomap.initialized) EClass.scene.elomapActor.Initialize(region.elomap);
+            if(region.elomap.GetCell(d.Land.X,d.Land.Y)==null || region.elomap.GetCell(d.Land.X,d.Land.Y).zone!=null) throw new InvalidOperationException(T("coordinate_collision",d.Land.X.ToString(),d.Land.Y.ToString()));
+            var tile=region.elomap.GetTileInfo(d.Land.X,d.Land.Y);
+            if(tile.source==null || tile.blocked || string.IsNullOrEmpty(tile.idZoneProfile)) throw new InvalidOperationException(T("coordinate_collision",d.Land.X.ToString(),d.Land.Y.ToString()));
+        }
+        internal static Zone Find(Snapshot d)
+        {
+            Zone z=EClass.game.spatials.Find(d.ZoneId);
+            int uid; bool marked=EClass.player.dialogFlags.TryGetValue(CharacterRegistry.ZoneKey(d.ZoneId),out uid);
+            if(z!=null && (!marked || uid!=z.uid || !(z is Zone_SaveDataAdventurer) || z.IsPCFaction || z.branch!=null)) throw new InvalidOperationException(T("zone_mismatch"));
+            if(z==null && marked) throw new InvalidOperationException(T("zone_mismatch"));
+            return z;
+        }
+        internal static void InstallMap(Snapshot d)
+        { MapValidator.ValidateSnapshot(d); AtomicWrite(MapPath(d.ZoneId),tmp=>File.Copy(ExportMapPath(d),tmp)); }
+        internal static void Register(Snapshot d)
+        {
+            EnsurePackage();
+            // Pending is persisted before writing either file. Retry is safe while no zone exists.
+            InstallMap(d); ZoneWorkbook.Write(BookPath(d.ZoneId),d);
+        }
+        internal static bool DefinitionReady(Snapshot d)
+        {
+            SourceZone.Row row;
+            return EClass.sources.zones.map.TryGetValue(d.ZoneId,out row) && row.type=="Zone_SaveDataAdventurer" && row.pos!=null && row.pos.Length>=3 && row.pos[0]==d.Land.X && row.pos[1]==d.Land.Y && row.pos[2]==d.Land.Icon && File.Exists(BookPath(d.ZoneId)) && File.Exists(MapPath(d.ZoneId));
+        }
+        internal static Zone Create(Snapshot d)
+        {
+            if(!DefinitionReady(d)) throw new InvalidOperationException(T("restart_needed"));
+            CheckLocation(d,null);
+            var region=RegionFor(d);
+            var z=SpatialGen.Create(d.ZoneId,region,register:true) as Zone_SaveDataAdventurer;
+            if(z==null || z.IsPCFaction) throw new InvalidOperationException(T("zone_mismatch"));
+            z.isKnown=true; z.dateExpire=0;
+            EClass.player.dialogFlags[CharacterRegistry.ZoneKey(d.ZoneId)]=z.uid;
+            if(region.elomap.initialized)
+            {
+                region.elomap.SetZone(z.x,z.y,z,updateMesh:true);
+                var cell=region.elomap.GetCell(z.x,z.y); if(cell!=null) cell.zone=z;
+            }
+            return z;
+        }
+    }
+}
+
+// ===== Zone/ZoneWorkbook.cs =====
+namespace AdventurersAcrossWorlds
+{
+    internal static class ZoneWorkbook
+    {
+        private static readonly XNamespace S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        private static readonly XNamespace R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        private static readonly XNamespace P = "http://schemas.openxmlformats.org/package/2006/relationships";
+        private static readonly XNamespace C = "http://schemas.openxmlformats.org/package/2006/content-types";
+        internal static void Write(string path, Snapshot d)
+        {
+            var headers = SourceZone.RowMapping.OrderBy(x=>x.Value).Select(x=>x.Key).ToArray();
+            var types = headers.Select(h=>SourceZone.TypeMapping[h]).ToArray();
+            var defaults = new Dictionary<string,string> { {"type","Zone"},{"LV","1"},{"chance","100"},{"idBiome","Plain"},{"dev","0"},{"image","default"} };
+            var l = d.Land;
+            var values = new Dictionary<string,string> { {"id",d.ZoneId},{"name_JP",l.Name},{"name",l.Name},{"type","Zone_SaveDataAdventurer"},{"LV","1"},{"chance","100"},{"value","0"},{"idProfile",l.Profile},{"idFile",d.ZoneId},{"idBiome",string.IsNullOrEmpty(l.Biome)?"Plain":l.Biome},{"tag","light"},{"dev","0"},{"image","default"},{"pos",l.X.ToString(CultureInfo.InvariantCulture)+","+l.Y.ToString(CultureInfo.InvariantCulture)+","+l.Icon.ToString(CultureInfo.InvariantCulture)} };
+            var sheetData = new XElement(S+"sheetData", Row(1,headers), Row(2,types), Row(3,headers.Select(h=>defaults.ContainsKey(h)?defaults[h]:null).ToArray()), Row(4,headers.Select(h=>values.ContainsKey(h)?values[h]:null).ToArray()));
+            AtomicWrite(path, tmp =>
+            {
+                using (var fs = File.Create(tmp)) using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+                {
+                    Add(zip, "[Content_Types].xml", new XElement(C + "Types",
+                        new XElement(C + "Default", new XAttribute("Extension", "rels"), new XAttribute("ContentType", "application/vnd.openxmlformats-package.relationships+xml")),
+                        new XElement(C + "Default", new XAttribute("Extension", "xml"), new XAttribute("ContentType", "application/xml")),
+                        new XElement(C + "Override", new XAttribute("PartName", "/xl/workbook.xml"), new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")),
+                        new XElement(C + "Override", new XAttribute("PartName", "/xl/worksheets/sheet1.xml"), new XAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"))));
+                    Add(zip, "_rels/.rels", new XElement(P + "Relationships", Relationship("rId1", R.NamespaceName + "/officeDocument", "xl/workbook.xml")));
+                    Add(zip, "xl/workbook.xml", new XElement(S + "workbook", new XAttribute(XNamespace.Xmlns + "r", R),
+                        new XElement(S + "sheets", new XElement(S + "sheet", new XAttribute("name", "Zone"), new XAttribute("sheetId", 1), new XAttribute(R + "id", "rId1")))));
+                    Add(zip, "xl/_rels/workbook.xml.rels", new XElement(P + "Relationships", Relationship("rId1", R.NamespaceName + "/worksheet", "worksheets/sheet1.xml")));
+                    Add(zip, "xl/worksheets/sheet1.xml", new XElement(S + "worksheet", new XElement(S + "dimension", new XAttribute("ref", "A1:" + Column(headers.Length - 1) + "4")), sheetData));
+                }
+            });
+        }
+        private static XElement Relationship(string id, string type, string target)
+        { return new XElement(P + "Relationship", new XAttribute("Id", id), new XAttribute("Type", type), new XAttribute("Target", target)); }
+        private static string Column(int i) { string s=""; for (i++;i>0;i=(i-1)/26) s=(char)('A'+(i-1)%26)+s; return s; }
+        private static XElement Row(int index, string[] values)
+        {
+            var r = new XElement(S + "row", new XAttribute("r", index));
+            for (int i = 0; i < values.Length; i++) if (values[i] != null)
+                r.Add(new XElement(S + "c", new XAttribute("r", Column(i) + index), new XAttribute("t", "inlineStr"),
+                    new XElement(S + "is", new XElement(S + "t", new XAttribute(XNamespace.Xml + "space", "preserve"), values[i]))));
+            return r;
+        }
+        private static void Add(ZipArchive zip, string path, XElement root)
+        { using (var stream = zip.CreateEntry(path).Open()) new XDocument(new XDeclaration("1.0", "UTF-8", null), root).Save(stream); }
+    }
+}
+
+// ===== Zone/Zone_SaveDataAdventurer.cs =====
+public class Zone_SaveDataAdventurer : Zone_Town
+{
+    public override bool ShouldRegenerate { get { return false; } }
+    public override bool CanSpawnAdv { get { return false; } }
+    public override bool RevealRoom { get { return true; } }
+    public override bool MakeTownProperties { get { return true; } }
+    public override int BaseElectricity { get { return 1000; } }
+    public override string idExport { get { return id; } }
+    public override string pathExport
+    {
+        get
+        {
+            if(id.StartsWith("aaw_",StringComparison.Ordinal)) return AdventurersAcrossWorlds.Storage.MapPath(id);
+            return Path.Combine(AdventurersAcrossWorlds.Plugin.Root,"Maps",id+".z");
+        }
+    }
+    public override void OnRegenerate() { }
+    public override void OnGenerateMap()
+    { foreach(Thing t in map.things.ToList()) if(t.IsContainer) { t.things.DestroyAll(); t.c_lockLv=0; } }
+}
